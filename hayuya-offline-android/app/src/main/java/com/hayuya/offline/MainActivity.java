@@ -11,6 +11,7 @@ import android.view.View;
 import android.graphics.Color;
 import ai.onnxruntime.*;
 import java.io.*;
+import java.nio.*;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
@@ -34,9 +35,9 @@ public final class MainActivity extends Activity {
  @Override public void onCreate(Bundle state){super.onCreate(state);
   LinearLayout col=new LinearLayout(this);col.setOrientation(1);int p=(int)(24*getResources().getDisplayMetrics().density);col.setPadding(p,p,p,p);col.setBackgroundColor(Color.rgb(15,21,33));
   TextView title=new TextView(this);title.setText("HAYUYA 3D OFFLINE");title.setTextColor(Color.WHITE);title.setTextSize(25);col.addView(title);
-  TextView desc=new TextView(this);desc.setText("V0.1 · ARM64 CPU compatibility lab\nNo internet permission · No remote server\nGeneration and GLB export not implemented yet.\nPowered by Tencent Hunyuan (Mini Turbo 2.0).");desc.setTextColor(0xffc5cdd9);desc.setTextSize(15);col.addView(desc);
-  importButton=new Button(this);importButton.setText("Import ONNX model folder");col.addView(importButton);
-  probeButton=new Button(this);probeButton.setText("Test CPU model compatibility");col.addView(probeButton);
+  TextView desc=new TextView(this);desc.setText("V0.1.3 · ARM64 CPU compatibility lab\nNo internet permission · No remote server\nGeneration and GLB export not implemented yet.\nPowered by Tencent Hunyuan (Mini Turbo 2.0).");desc.setTextColor(0xffc5cdd9);desc.setTextSize(15);col.addView(desc);
+  importButton=new Button(this);importButton.setText("Import any ONNX model(s) from folder");col.addView(importButton);
+  probeButton=new Button(this);probeButton.setText("Test CPU models + real VAE inference");col.addView(probeButton);
   ScrollView sc=new ScrollView(this);log=new TextView(this);log.setTextColor(0xffd4e8f9);log.setTextIsSelectable(true);sc.addView(log);col.addView(sc,new LinearLayout.LayoutParams(-1,0,1));
   setContentView(col);append("ABI: "+Arrays.toString(android.os.Build.SUPPORTED_ABIS));append("Available CPU threads: "+Runtime.getRuntime().availableProcessors());
   importButton.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),PICK));
@@ -47,8 +48,9 @@ public final class MainActivity extends Activity {
   String root=DocumentsContract.getTreeDocumentId(tree);Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,root);Map<String,String> ids=new HashMap<>();
   try(Cursor c=getContentResolver().query(children,new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME},null,null,null)){
    if(c==null)throw new IOException("Cannot read folder");while(c.moveToNext())ids.put(c.getString(1),c.getString(0));}
-  for(String[] m:MODELS)if(!ids.containsKey(m[0]))throw new IOException("Missing "+m[0]);
-  for(String[] m:MODELS){File dst=new File(models(),m[0]);if(dst.isFile()&&hash(dst).equals(m[1])){append("Already verified "+m[0]);continue;}
+  int available=0;for(String[] m:MODELS)if(ids.containsKey(m[0]))available++;
+  if(available==0)throw new IOException("No recognized ONNX model files");
+  for(String[] m:MODELS){if(!ids.containsKey(m[0]))continue;File dst=new File(models(),m[0]);if(dst.isFile()&&hash(dst).equals(m[1])){append("Already verified "+m[0]);continue;}
    append("Importing "+m[0]);File temp=new File(models(),m[0]+".part");
    try{Uri u=DocumentsContract.buildDocumentUriUsingTree(tree,ids.get(m[0]));
     MessageDigest md=MessageDigest.getInstance("SHA-256");
@@ -56,7 +58,7 @@ public final class MainActivity extends Activity {
     if(!hex(md.digest()).equals(m[1]))throw new IOException("SHA-256 mismatch "+m[0]);
     if(!temp.renameTo(dst))throw new IOException("Cannot install "+m[0]);append("Verified "+m[0]);
    }finally{if(temp.exists())temp.delete();}
-  }append("All four files verified. Run compatibility test.");
+  }append("Selected files verified. VAE Query alone supports the first inference test.");
  }catch(Exception e){append("IMPORT FAILED: "+e);}}
  private static String hex(byte[] bytes){StringBuilder s=new StringBuilder();for(byte b:bytes)s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
  private static String hash(File f)throws Exception{MessageDigest m=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(f)){byte[] b=new byte[1024*1024];int n;while((n=in.read(b))!=-1)m.update(b,0,n);}return hex(m.digest());}
@@ -68,8 +70,37 @@ public final class MainActivity extends Activity {
    try(OrtSession.SessionOptions o=new OrtSession.SessionOptions()){
     o.setIntraOpNumThreads(Math.min(4,Runtime.getRuntime().availableProcessors()));o.setInterOpNumThreads(1);
     o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
-    try(OrtSession s=env.createSession(f.getAbsolutePath(),o)){append("Session OK: "+s.getInputNames()+" -> "+s.getOutputNames()+" ("+(android.os.SystemClock.elapsedRealtime()-start)+" ms)");passed++;}
+    try(OrtSession s=env.createSession(f.getAbsolutePath(),o)){append("Session OK: "+s.getInputNames()+" -> "+s.getOutputNames()+" ("+(android.os.SystemClock.elapsedRealtime()-start)+" ms)");passed++;if(m[0].equals("vae_query.onnx"))querySmoke(env,s);}
    }
   }catch(Exception|LinkageError e){append("Session FAILED: "+e);}
  }append("CPU session creation: "+passed+"/4. No inference or mesh generation certified.");}
+ private void querySmoke(OrtEnvironment env,OrtSession session)throws Exception{
+  float[] points=new float[96];for(int i=0;i<points.length;i++)points[i]=-1.01f+2.02f*i/(points.length-1);
+  long[] kvShape={1,8,3072,64};
+  int kvElements=8*3072*64;
+  ShortBuffer k=ByteBuffer.allocateDirect(kvElements*2).order(ByteOrder.nativeOrder()).asShortBuffer();
+  ShortBuffer v=ByteBuffer.allocateDirect(kvElements*2).order(ByteOrder.nativeOrder()).asShortBuffer();
+  try(OnnxTensor p=OnnxTensor.createTensor(env,FloatBuffer.wrap(points),new long[]{1,32,3});
+      OnnxTensor kt=OnnxTensor.createTensor(env,k,kvShape,OnnxJavaType.FLOAT16);
+      OnnxTensor vt=OnnxTensor.createTensor(env,v,kvShape,OnnxJavaType.FLOAT16)){
+    Map<String,OnnxTensor> feed=new HashMap<>();feed.put("points",p);feed.put("k",kt);feed.put("v",vt);
+    float[] reference=null;
+    for(int repeat=0;repeat<2;repeat++){
+      long t=System.nanoTime();
+      try(OrtSession.Result result=session.run(feed)){
+        double ms=(System.nanoTime()-t)/1e6;
+        Object value=result.get("logits").orElseThrow(()->new IOException("Missing logits")).getValue();
+        if(!(value instanceof float[]))throw new IOException("Unexpected logits type");
+        float[] values=(float[])value;
+        if(values.length!=32)throw new IOException("Unexpected logits count "+values.length);
+        for(float x:values)if(!Float.isFinite(x))throw new IOException("Non-finite logits");
+        if(reference!=null)for(int i=0;i<values.length;i++)if(Math.abs(reference[i]-values[i])>1e-5f+1e-5f*Math.abs(reference[i]))throw new IOException("Repeatability mismatch");
+        reference=values.clone();
+        append(String.format(Locale.ROOT,"VAE real inference run %d: %.3f ms, 32 finite logits",repeat+1,ms));
+      }
+    }
+    append("VAE QUERY CPU INFERENCE PASS (synthetic inputs; no generated mesh)");
+  }
+ }
+
 }
