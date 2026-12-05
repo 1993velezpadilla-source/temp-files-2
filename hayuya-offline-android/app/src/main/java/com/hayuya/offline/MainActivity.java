@@ -35,7 +35,7 @@ public final class MainActivity extends Activity {
  @Override public void onCreate(Bundle state){super.onCreate(state);
   LinearLayout col=new LinearLayout(this);col.setOrientation(1);int p=(int)(24*getResources().getDisplayMetrics().density);col.setPadding(p,p,p,p);col.setBackgroundColor(Color.rgb(15,21,33));
   TextView title=new TextView(this);title.setText("HAYUYA 3D OFFLINE");title.setTextColor(Color.WHITE);title.setTextSize(25);col.addView(title);
-  TextView desc=new TextView(this);desc.setText("V0.1.3 · ARM64 CPU compatibility lab\nNo internet permission · No remote server\nGeneration and GLB export not implemented yet.\nPowered by Tencent Hunyuan (Mini Turbo 2.0).");desc.setTextColor(0xffc5cdd9);desc.setTextSize(15);col.addView(desc);
+  TextView desc=new TextView(this);desc.setText("V0.1.4 · ARM64 CPU compatibility lab\nNo internet permission · No remote server\nGeneration and GLB export not implemented yet.\nPowered by Tencent Hunyuan (Mini Turbo 2.0).");desc.setTextColor(0xffc5cdd9);desc.setTextSize(15);col.addView(desc);
   importButton=new Button(this);importButton.setText("Import any ONNX model(s) from folder");col.addView(importButton);
   probeButton=new Button(this);probeButton.setText("Test CPU models + real VAE inference");col.addView(probeButton);
   ScrollView sc=new ScrollView(this);log=new TextView(this);log.setTextColor(0xffd4e8f9);log.setTextIsSelectable(true);sc.addView(log);col.addView(sc,new LinearLayout.LayoutParams(-1,0,1));
@@ -62,18 +62,23 @@ public final class MainActivity extends Activity {
  }catch(Exception e){append("IMPORT FAILED: "+e);}}
  private static String hex(byte[] bytes){StringBuilder s=new StringBuilder();for(byte b:bytes)s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
  private static String hash(File f)throws Exception{MessageDigest m=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(f)){byte[] b=new byte[1024*1024];int n;while((n=in.read(b))!=-1)m.update(b,0,n);}return hex(m.digest());}
- private void probe(){int passed=0;for(String[] m:MODELS){
+ private void probe(){int passed=0,missing=0,failed=0;boolean queryPassed=false;for(String[] m:MODELS){
   File f=new File(models(),m[0]);try{
-   if(!f.isFile()||!hash(f).equals(m[1]))throw new IOException("Model absent or invalid");
+   if(!f.isFile()){missing++;append("NOT IMPORTED: "+m[0]);continue;}
+   if(!hash(f).equals(m[1]))throw new IOException("Model integrity failed: "+m[0]);
    append("Opening CPU session: "+m[0]);long start=android.os.SystemClock.elapsedRealtime();
    OrtEnvironment env=OrtEnvironment.getEnvironment();
    try(OrtSession.SessionOptions o=new OrtSession.SessionOptions()){
     o.setIntraOpNumThreads(Math.min(4,Runtime.getRuntime().availableProcessors()));o.setInterOpNumThreads(1);
     o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
-    try(OrtSession s=env.createSession(f.getAbsolutePath(),o)){append("Session OK: "+s.getInputNames()+" -> "+s.getOutputNames()+" ("+(android.os.SystemClock.elapsedRealtime()-start)+" ms)");passed++;if(m[0].equals("vae_query.onnx"))querySmoke(env,s);}
+    try(OrtSession s=env.createSession(f.getAbsolutePath(),o)){append("Session OK: "+s.getInputNames()+" -> "+s.getOutputNames()+" ("+(android.os.SystemClock.elapsedRealtime()-start)+" ms)");passed++;if(m[0].equals("vae_query.onnx")){querySmoke(env,s);queryPassed=true;}}
    }
-  }catch(Exception|LinkageError e){append("Session FAILED: "+e);}
- }append("CPU session creation: "+passed+"/4. No inference or mesh generation certified.");}
+  }catch(Exception|LinkageError e){failed++;append("MODEL TEST FAILED "+m[0]+": "+e);}
+ }append("CPU sessions opened: "+passed+"/4; not imported: "+missing+"; model test errors: "+failed);
+ append("VAE Query inference: "+(queryPassed?"PASS":"NOT PASSED"));
+ if(queryPassed&&new File(models(),"vae_kv.onnx").isFile()){try{decoderSmoke();}catch(Exception|LinkageError e){append("VAE CHAIN FAILED: "+e);}}
+ else append("VAE chain not tested: import vae_kv.onnx and vae_query.onnx.");
+ append("Full image-to-mesh generation not certified.");}
  private void querySmoke(OrtEnvironment env,OrtSession session)throws Exception{
   float[] points=new float[96];for(int i=0;i<points.length;i++)points[i]=-1.01f+2.02f*i/(points.length-1);
   long[] kvShape={1,8,3072,64};
@@ -101,6 +106,43 @@ public final class MainActivity extends Activity {
     }
     append("VAE QUERY CPU INFERENCE PASS (synthetic inputs; no generated mesh)");
   }
+ }
+
+ private void decoderSmoke()throws Exception{
+  File kv=new File(models(),"vae_kv.onnx"),q=new File(models(),"vae_query.onnx");
+  if(!hash(kv).equals(MODELS[2][1])||!hash(q).equals(MODELS[3][1]))throw new IOException("Decoder hash mismatch");
+  OrtEnvironment env=OrtEnvironment.getEnvironment();
+  float[] latents=new float[3072*64];Random rng=new Random(12345L);
+  for(int i=0;i<latents.length;i++)latents[i]=(float)rng.nextGaussian();
+  float[] points=new float[96];for(int i=0;i<96;i++)points[i]=-1.01f+2.02f*i/95;
+  try(OrtSession.SessionOptions o=new OrtSession.SessionOptions()){
+   o.setIntraOpNumThreads(Math.min(4,Runtime.getRuntime().availableProcessors()));o.setInterOpNumThreads(1);o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
+   append("Running VAE KV with 3,072 synthetic latents");
+   long start=System.nanoTime();
+   try(OrtSession decoder=env.createSession(kv.getAbsolutePath(),o);
+       OnnxTensor z=OnnxTensor.createTensor(env,FloatBuffer.wrap(latents),new long[]{1,3072,64});
+       OrtSession.Result cache=decoder.run(Collections.singletonMap("latents",z))){
+    OnnxTensor k=(OnnxTensor)cache.get("k").orElseThrow(()->new IOException("Missing k"));
+    OnnxTensor v=(OnnxTensor)cache.get("v").orElseThrow(()->new IOException("Missing v"));
+    for(OnnxTensor a:new OnnxTensor[]{k,v})if(a.getInfo().type!=OnnxJavaType.FLOAT16||!Arrays.equals(a.getInfo().getShape(),new long[]{1,8,3072,64}))throw new IOException("Invalid KV tensor");
+    append(String.format(Locale.ROOT,"VAE KV output: %.3f seconds",(System.nanoTime()-start)/1e9));
+    try(OrtSession query=env.createSession(q.getAbsolutePath(),o);
+        OnnxTensor p=OnnxTensor.createTensor(env,FloatBuffer.wrap(points),new long[]{1,32,3})){
+      Map<String,OnnxTensor> feed=new HashMap<>();feed.put("points",p);feed.put("k",k);feed.put("v",v);
+      float[] ref=null;
+      for(int i=0;i<2;i++){
+       long t=System.nanoTime();
+       try(OrtSession.Result result=query.run(feed)){
+        float[] vals=(float[])result.get("logits").orElseThrow(()->new IOException("Missing logits")).getValue();
+        if(vals.length!=32)throw new IOException("Unexpected logits count");
+        for(int j=0;j<vals.length;j++){if(!Float.isFinite(vals[j]))throw new IOException("Non-finite logits");if(ref!=null&&Math.abs(vals[j]-ref[j])>1e-5f+1e-5f*Math.abs(ref[j]))throw new IOException("Repeatability mismatch");}
+        ref=vals.clone();append(String.format(Locale.ROOT,"Linked VAE query %d: %.3f ms",i+1,(System.nanoTime()-t)/1e6));
+       }
+      }
+    }
+   }
+  }
+  append("VAE KV + QUERY CPU INFERENCE PASS (synthetic latents; no mesh)");
  }
 
 }
