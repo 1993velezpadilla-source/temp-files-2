@@ -1,4 +1,4 @@
-name: HAYUYA Offline ARM64 APK V0.1.4
+name: HAYUYA Offline ARM64 APK V0.1.5
 on:
   push:
     branches: [hayuya-offline-android-v0.1]
@@ -44,11 +44,11 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$APK" | tee permissions.txt
           if grep -q android.permission.INTERNET permissions.txt; then exit 1; fi
           mkdir -p out
-          cp "$APK" out/HAYUYA-Offline-V0.1.4-arm64.apk
+          cp "$APK" out/HAYUYA-Offline-V0.1.5-arm64.apk
           cd out
           sha256sum *.apk > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: HAYUYA-Offline-V0.1.4-arm64
+          name: HAYUYA-Offline-V0.1.5-arm64
           path: out/
           if-no-files-found: error
