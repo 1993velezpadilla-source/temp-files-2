@@ -1,0 +1,117 @@
+name: Hunyuan Mini CPU offline qualification
+on:
+  push:
+    branches: [test/hunyuan-mini-cpu]
+    paths: ['.github/workflows/hunyuan-mini-cpu-offline.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cpu-shape:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CUDA_VISIBLE_DEVICES: '-1'
+      USE_SAGEATTN: '0'
+      OMP_NUM_THREADS: '4'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Get official engine and CPU dependencies
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git engine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          git -C engine rev-parse HEAD | Out-File evidence/upstream.txt
+          python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install "numpy<2" "transformers==4.49.0" "diffusers==0.32.2" "huggingface_hub<1" einops opencv-python omegaconf tqdm trimesh pymeshlab pygltflib xatlas accelerate scipy scikit-image pillow safetensors psutil rembg onnxruntime ninja pybind11
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip freeze | Out-File evidence/dependencies.txt
+      - name: Stage official model cache while online
+        shell: pwsh
+        run: |
+          @'
+          import sys, pathlib, torch
+          sys.path.insert(0, str(pathlib.Path("engine").resolve()))
+          from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+          torch.set_num_threads(4)
+          Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+              "tencent/Hunyuan3D-2mini", subfolder="hunyuan3d-dit-v2-mini-turbo",
+              device="cpu", dtype=torch.float32, use_safetensors=True)
+          print("ONLINE STAGING COMPLETE", flush=True)
+          '@ | Set-Content -Encoding UTF8 stage.py
+          python stage.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Generate actual 3D mesh with Python network access blocked
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_DATASETS_OFFLINE: '1'
+        shell: pwsh
+        run: |
+          @'
+          import sys, time, json, hashlib, pathlib, socket
+          blocked = []
+          def deny_network(event, args):
+              if event in ("socket.connect", "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex", "socket.gethostbyaddr", "socket.sendto"):
+                  blocked.append(event)
+                  raise RuntimeError("Offline test blocked: " + event)
+          sys.addaudithook(deny_network)
+          try:
+              socket.getaddrinfo("offline-test.invalid", 443)
+          except RuntimeError:
+              pass
+          else:
+              raise AssertionError("Network guard inactive")
+          assert blocked == ["socket.getaddrinfo"]
+          blocked.clear()
+          import torch, psutil, numpy as np, trimesh
+          from PIL import Image
+          sys.path.insert(0, str(pathlib.Path("engine").resolve()))
+          from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+          assert not torch.cuda.is_available() and torch.version.cuda is None
+          torch.set_num_threads(min(4, psutil.cpu_count(logical=True)))
+          out = pathlib.Path("evidence")
+          img = Image.open("engine/assets/demo.png").convert("RGBA")
+          img.save(out / "input.png")
+          t = time.monotonic()
+          pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+              "tencent/Hunyuan3D-2mini", subfolder="hunyuan3d-dit-v2-mini-turbo",
+              device="cpu", dtype=torch.float32, use_safetensors=True)
+          print("MODEL LOADED", time.monotonic()-t, flush=True)
+          assert all(p.device.type == "cpu" for p in pipeline.model.parameters())
+          start = time.monotonic()
+          mesh = pipeline(image=img, num_inference_steps=5, octree_resolution=96,
+                          num_chunks=2048, mc_algo="mc",
+                          generator=torch.Generator(device="cpu").manual_seed(12345),
+                          output_type="trimesh")[0]
+          elapsed = time.monotonic()-start
+          assert mesh is not None and len(mesh.vertices)>0 and len(mesh.faces)>0
+          assert np.isfinite(mesh.vertices).all() and np.all(mesh.faces>=0) and np.max(mesh.faces)<len(mesh.vertices)
+          file = out / "hunyuan-mini-cpu-offline.glb"
+          mesh.export(file)
+          loaded = trimesh.load(file, force="scene")
+          assert len(loaded.geometry)>0
+          assert not blocked, blocked
+          report = dict(offline_env=True, python_network_attempts=len(blocked), device="cpu", cuda_available=torch.cuda.is_available(),
+                        torch_version=torch.__version__, ram_bytes=psutil.virtual_memory().total,
+                        vertices=len(mesh.vertices), faces=len(mesh.faces),
+                        seconds=elapsed, sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
+                        octree_resolution=96, inference_steps=5, textured=False)
+          (out/"report.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2))
+          '@ | Set-Content -Encoding UTF8 smoke.py
+          python smoke.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hunyuan-mini-cpu-offline-evidence
+          path: evidence/
+          retention-days: 7
