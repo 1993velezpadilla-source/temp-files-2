@@ -1,0 +1,47 @@
+name: HAYUYA Offline ARM64 APK V0.1
+on:
+  push:
+    branches: [hayuya-offline-android-v0.1]
+    paths: ['hayuya-offline-android/**', '.github/workflows/hayuya-offline-android.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - run: gradle --no-daemon :app:assembleDebug
+        working-directory: hayuya-offline-android
+      - name: Verify ARM64 and absence of Internet permission
+        run: |
+          set -euo pipefail
+          APK=hayuya-offline-android/app/build/outputs/apk/debug/app-debug.apk
+          python3 - "$APK" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              libs=[x for x in z.namelist() if x.startswith("lib/") and x.endswith(".so")]
+              assert libs and all(x.startswith("lib/arm64-v8a/") for x in libs),libs
+              assert any("libonnxruntime" in x for x in libs),libs
+          PY
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$APK" | tee permissions.txt
+          if grep -q android.permission.INTERNET permissions.txt; then exit 1; fi
+          mkdir -p out
+          cp "$APK" out/HAYUYA-Offline-V0.1-arm64.apk
+          cd out
+          sha256sum *.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HAYUYA-Offline-V0.1-arm64
+          path: out/
+          if-no-files-found: error
