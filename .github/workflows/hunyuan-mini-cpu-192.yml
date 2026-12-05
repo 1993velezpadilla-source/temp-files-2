@@ -1,0 +1,92 @@
+name: Hunyuan Mini CPU resolution 192 qualification
+on:
+  push:
+    branches: [test/hunyuan-mini-cpu]
+    paths: ['.github/workflows/hunyuan-mini-cpu-192.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cpu-shape:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CUDA_VISIBLE_DEVICES: '-1'
+      USE_SAGEATTN: '0'
+      OMP_NUM_THREADS: '4'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Get official engine and CPU dependencies
+        shell: pwsh
+        run: |
+          git init engine
+          git -C engine remote add origin https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git
+          git -C engine fetch --depth 1 origin f8db63096c8282cb27354314d896feba5ba6ff8a
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C engine checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          git -C engine rev-parse HEAD | Out-File evidence/upstream.txt
+          python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install "numpy<2" "transformers==4.49.0" "diffusers==0.32.2" "huggingface_hub<1" einops opencv-python omegaconf tqdm trimesh pymeshlab pygltflib xatlas accelerate scipy scikit-image pillow safetensors psutil rembg onnxruntime ninja pybind11
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip freeze | Out-File evidence/dependencies.txt
+      - name: Generate actual 3D mesh using CPU
+        shell: pwsh
+        run: |
+          @'
+          import sys, time, json, hashlib, pathlib
+          import torch, psutil, numpy as np, trimesh
+          from PIL import Image
+          sys.path.insert(0, str(pathlib.Path("engine").resolve()))
+          from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+          assert not torch.cuda.is_available() and torch.version.cuda is None
+          torch.set_num_threads(min(4, psutil.cpu_count(logical=True)))
+          out = pathlib.Path("evidence")
+          img = Image.open("engine/assets/demo.png").convert("RGBA")
+          img.save(out / "input.png")
+          t = time.monotonic()
+          pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+              "tencent/Hunyuan3D-2mini", subfolder="hunyuan3d-dit-v2-mini-turbo",
+              device="cpu", dtype=torch.float32, use_safetensors=True)
+          print("MODEL LOADED", time.monotonic()-t, flush=True)
+          assert all(p.device.type == "cpu" for p in pipeline.model.parameters())
+          start = time.monotonic()
+          mesh = pipeline(image=img, num_inference_steps=5, octree_resolution=192,
+                          num_chunks=2048, mc_algo="mc",
+                          generator=torch.Generator(device="cpu").manual_seed(12345),
+                          output_type="trimesh")[0]
+          elapsed = time.monotonic()-start
+          assert mesh is not None and len(mesh.vertices)>0 and len(mesh.faces)>0
+          assert np.isfinite(mesh.vertices).all() and np.all(mesh.faces>=0) and np.max(mesh.faces)<len(mesh.vertices)
+          file = out / "hunyuan-mini-cpu-192.glb"
+          mesh.export(file)
+          assert file.read_bytes()[:4] == b'glTF'
+          loaded = trimesh.load(file, force="scene")
+          assert len(loaded.geometry)>0
+          report = dict(device="cpu", cuda_available=torch.cuda.is_available(),
+                        torch_version=torch.__version__, ram_bytes=psutil.virtual_memory().total,
+                        vertices=len(mesh.vertices), faces=len(mesh.faces),
+                        watertight=bool(mesh.is_watertight), winding_consistent=bool(mesh.is_winding_consistent),
+                        glb_bytes=file.stat().st_size, bounds=mesh.bounds.tolist(),
+                        degenerate_faces=int(np.count_nonzero(mesh.area_faces <= 1e-12)),
+                        components=len(mesh.split(only_watertight=False)),
+                        seconds=elapsed, sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
+                        octree_resolution=192, inference_steps=5, textured=False)
+          (out/"report.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2))
+          '@ | Set-Content -Encoding UTF8 smoke.py
+          python smoke.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hunyuan-mini-cpu-192-evidence
+          path: evidence/
+          retention-days: 7
