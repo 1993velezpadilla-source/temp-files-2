@@ -1,0 +1,29 @@
+name: TripoSG Windows CUDA availability
+on:
+  push:
+    branches: [test/triposg-windows-gpu-probe]
+    paths: [.github/workflows/triposg-windows-gpu-probe.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  hardware:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inventory hardware and check CUDA prerequisite
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_VideoController | Format-Table Name, AdapterRAM, DriverVersion
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory, NumberOfLogicalProcessors
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Free
+          $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+          if (-not $smi) {
+            Write-Host "::error::NVIDIA driver utility not present. TripoSG CUDA inference not attempted."
+            exit 1
+          }
+          & $smi.Source --query-gpu=name,memory.total,driver_version --format=csv
+          if ($LASTEXITCODE -ne 0) { throw "NVIDIA GPU query failed; inference not attempted." }
+          $memory = & $smi.Source --query-gpu=memory.total --format=csv,noheader,nounits
+          if (-not ($memory | Where-Object { [int]$_.Trim() -ge 8192 })) { throw "No GPU with at least 8 GiB VRAM." }
+          "GPU prerequisite detected; this is a hardware probe, not inference certification." | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
