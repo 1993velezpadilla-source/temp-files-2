@@ -19,7 +19,7 @@ import java.util.concurrent.*;
 public final class MainActivity extends Activity {
  private final ExecutorService worker=Executors.newSingleThreadExecutor();
  private TextView log;
- private Button importButton,probeButton,ditButton;
+ private Button importButton,probeButton,ditButton,dinoButton;
  private volatile boolean busy;
  private static final int PICK=42;
  private static final String[][] MODELS={
@@ -30,20 +30,22 @@ public final class MainActivity extends Activity {
  };
  private File models(){File d=new File(getFilesDir(),"models");d.mkdirs();return d;}
  private void append(String s){runOnUiThread(()->log.append(s+"\n"));}
- private void work(Runnable r){if(busy)return;busy=true;importButton.setEnabled(false);probeButton.setEnabled(false);ditButton.setEnabled(false);
- worker.execute(()->{try{r.run();}catch(Exception|LinkageError e){append("ERROR: "+e);}finally{runOnUiThread(()->{busy=false;importButton.setEnabled(true);probeButton.setEnabled(true);ditButton.setEnabled(true);});}});}
+ private void work(Runnable r){if(busy)return;busy=true;importButton.setEnabled(false);probeButton.setEnabled(false);ditButton.setEnabled(false);dinoButton.setEnabled(false);
+ worker.execute(()->{try{r.run();}catch(Exception|LinkageError e){append("ERROR: "+e);}finally{runOnUiThread(()->{busy=false;importButton.setEnabled(true);probeButton.setEnabled(true);ditButton.setEnabled(true);dinoButton.setEnabled(true);});}});}
  @Override public void onCreate(Bundle state){super.onCreate(state);
   LinearLayout col=new LinearLayout(this);col.setOrientation(1);int p=(int)(24*getResources().getDisplayMetrics().density);col.setPadding(p,p,p,p);col.setBackgroundColor(Color.rgb(15,21,33));
   TextView title=new TextView(this);title.setText("HAYUYA 3D OFFLINE");title.setTextColor(Color.WHITE);title.setTextSize(25);col.addView(title);
-  TextView desc=new TextView(this);desc.setText("V0.1.5 · ARM64 CPU compatibility lab\nNo internet permission · No remote server\nGeneration and GLB export not implemented yet.\nPowered by Tencent Hunyuan (Mini Turbo 2.0).");desc.setTextColor(0xffc5cdd9);desc.setTextSize(15);col.addView(desc);
+  TextView desc=new TextView(this);desc.setText("V0.1.6 · ARM64 CPU compatibility lab\nNo internet permission · No remote server\nGeneration and GLB export not implemented yet.\nPowered by Tencent Hunyuan (Mini Turbo 2.0).");desc.setTextColor(0xffc5cdd9);desc.setTextSize(15);col.addView(desc);
   importButton=new Button(this);importButton.setText("Import any ONNX model(s) from folder");col.addView(importButton);
   probeButton=new Button(this);probeButton.setText("Test CPU models + real VAE inference");col.addView(probeButton);
   ditButton=new Button(this);ditButton.setText("Test DiT Turbo (small CPU probe)");col.addView(ditButton);
+  dinoButton=new Button(this);dinoButton.setText("Test DINOv2 image encoder");col.addView(dinoButton);
   ScrollView sc=new ScrollView(this);log=new TextView(this);log.setTextColor(0xffd4e8f9);log.setTextIsSelectable(true);sc.addView(log);col.addView(sc,new LinearLayout.LayoutParams(-1,0,1));
   setContentView(col);append("ABI: "+Arrays.toString(android.os.Build.SUPPORTED_ABIS));append("Available CPU threads: "+Runtime.getRuntime().availableProcessors());
   importButton.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),PICK));
   probeButton.setOnClickListener(v->work(this::probe));
   ditButton.setOnClickListener(v->work(()->{try{ditSmoke();}catch(Exception|LinkageError e){append("DIT TEST FAILED: "+e);}}));
+  dinoButton.setOnClickListener(v->work(()->{try{dinoSmoke();}catch(Exception|LinkageError e){append("DINO TEST FAILED: "+e);}}));
  }
  @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==PICK&&result==RESULT_OK&&data!=null&&data.getData()!=null){Uri tree=data.getData();work(()->importModels(tree));}}
  private void importModels(Uri tree){try{
@@ -182,6 +184,38 @@ public final class MainActivity extends Activity {
    }
   }
   append("DIT TURBO SMALL CPU INFERENCE PASS (synthetic conditioning; no mesh)");
+ }
+
+ private void dinoSmoke()throws Exception{
+  File f=new File(models(),MODELS[0][0]);
+  if(!f.isFile()){append("NOT IMPORTED: "+MODELS[0][0]);return;}
+  if(!hash(f).equals(MODELS[0][1]))throw new IOException("DINO integrity failed");
+  final int side=1022,plane=side*side;
+  FloatBuffer image=ByteBuffer.allocateDirect(3*plane*4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+  for(int c=0;c<3;c++)for(int y=0;y<side;y++)for(int x=0;x<side;x++)image.put((x-511)*(x-511)+(y-511)*(y-511)<160000?0.25f:1f);
+  image.flip();
+  OrtEnvironment env=OrtEnvironment.getEnvironment();
+  append("DINOv2 INT8: 1022x1022 synthetic test image, CPU only");
+  try(OrtSession.SessionOptions o=new OrtSession.SessionOptions()){
+   o.setIntraOpNumThreads(Math.min(4,Runtime.getRuntime().availableProcessors()));o.setInterOpNumThreads(1);o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+   long start=System.nanoTime();
+   try(OrtSession session=env.createSession(f.getAbsolutePath(),o);OnnxTensor input=OnnxTensor.createTensor(env,image,new long[]{1,3,side,side})){
+    append(String.format(Locale.ROOT,"DINO session ready: %.3f s",(System.nanoTime()-start)/1e9));
+    long t=System.nanoTime();
+    try(OrtSession.Result result=session.run(Collections.singletonMap("image",input))){
+     double seconds=(System.nanoTime()-t)/1e9;
+     OnnxTensor cond=(OnnxTensor)result.get("cond").orElseThrow(()->new IOException("Missing cond"));
+     if(cond.getInfo().type!=OnnxJavaType.FLOAT16||!Arrays.equals(cond.getInfo().getShape(),new long[]{1,5330,1536}))throw new IOException("Invalid cond tensor");
+     ShortBuffer b=cond.getShortBuffer();int n=5330*1536;
+     if(b==null||b.remaining()!=n)throw new IOException("Invalid condition buffer");
+     boolean varied=false;short first=b.get(b.position());
+     while(b.hasRemaining()){short value=b.get();if((value&0x7c00)==0x7c00)throw new IOException("Non-finite FP16 feature");varied|=value!=first;}
+     if(!varied)throw new IOException("Constant features");
+     append(String.format(Locale.ROOT,"DINO inference: %.3f s; %d finite FP16 features",seconds,n));
+    }
+   }
+  }
+  append("DINO CPU INFERENCE PASS (synthetic image; no mesh)");
  }
 
 }
