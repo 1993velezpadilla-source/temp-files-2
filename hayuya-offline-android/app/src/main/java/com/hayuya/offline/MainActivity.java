@@ -19,7 +19,7 @@ import java.util.concurrent.*;
 public final class MainActivity extends Activity {
  private final ExecutorService worker=Executors.newSingleThreadExecutor();
  private TextView log;
- private Button importButton,probeButton;
+ private Button importButton,probeButton,ditButton;
  private volatile boolean busy;
  private static final int PICK=42;
  private static final String[][] MODELS={
@@ -30,18 +30,20 @@ public final class MainActivity extends Activity {
  };
  private File models(){File d=new File(getFilesDir(),"models");d.mkdirs();return d;}
  private void append(String s){runOnUiThread(()->log.append(s+"\n"));}
- private void work(Runnable r){if(busy)return;busy=true;importButton.setEnabled(false);probeButton.setEnabled(false);
- worker.execute(()->{try{r.run();}catch(Exception|LinkageError e){append("ERROR: "+e);}finally{runOnUiThread(()->{busy=false;importButton.setEnabled(true);probeButton.setEnabled(true);});}});}
+ private void work(Runnable r){if(busy)return;busy=true;importButton.setEnabled(false);probeButton.setEnabled(false);ditButton.setEnabled(false);
+ worker.execute(()->{try{r.run();}catch(Exception|LinkageError e){append("ERROR: "+e);}finally{runOnUiThread(()->{busy=false;importButton.setEnabled(true);probeButton.setEnabled(true);ditButton.setEnabled(true);});}});}
  @Override public void onCreate(Bundle state){super.onCreate(state);
   LinearLayout col=new LinearLayout(this);col.setOrientation(1);int p=(int)(24*getResources().getDisplayMetrics().density);col.setPadding(p,p,p,p);col.setBackgroundColor(Color.rgb(15,21,33));
   TextView title=new TextView(this);title.setText("HAYUYA 3D OFFLINE");title.setTextColor(Color.WHITE);title.setTextSize(25);col.addView(title);
-  TextView desc=new TextView(this);desc.setText("V0.1.4 · ARM64 CPU compatibility lab\nNo internet permission · No remote server\nGeneration and GLB export not implemented yet.\nPowered by Tencent Hunyuan (Mini Turbo 2.0).");desc.setTextColor(0xffc5cdd9);desc.setTextSize(15);col.addView(desc);
+  TextView desc=new TextView(this);desc.setText("V0.1.5 · ARM64 CPU compatibility lab\nNo internet permission · No remote server\nGeneration and GLB export not implemented yet.\nPowered by Tencent Hunyuan (Mini Turbo 2.0).");desc.setTextColor(0xffc5cdd9);desc.setTextSize(15);col.addView(desc);
   importButton=new Button(this);importButton.setText("Import any ONNX model(s) from folder");col.addView(importButton);
   probeButton=new Button(this);probeButton.setText("Test CPU models + real VAE inference");col.addView(probeButton);
+  ditButton=new Button(this);ditButton.setText("Test DiT Turbo (small CPU probe)");col.addView(ditButton);
   ScrollView sc=new ScrollView(this);log=new TextView(this);log.setTextColor(0xffd4e8f9);log.setTextIsSelectable(true);sc.addView(log);col.addView(sc,new LinearLayout.LayoutParams(-1,0,1));
   setContentView(col);append("ABI: "+Arrays.toString(android.os.Build.SUPPORTED_ABIS));append("Available CPU threads: "+Runtime.getRuntime().availableProcessors());
   importButton.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),PICK));
   probeButton.setOnClickListener(v->work(this::probe));
+  ditButton.setOnClickListener(v->work(()->{try{ditSmoke();}catch(Exception|LinkageError e){append("DIT TEST FAILED: "+e);}}));
  }
  @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==PICK&&result==RESULT_OK&&data!=null&&data.getData()!=null){Uri tree=data.getData();work(()->importModels(tree));}}
  private void importModels(Uri tree){try{
@@ -143,6 +145,43 @@ public final class MainActivity extends Activity {
    }
   }
   append("VAE KV + QUERY CPU INFERENCE PASS (synthetic latents; no mesh)");
+ }
+
+ private void ditSmoke()throws Exception{
+  File f=new File(models(),"dit_turbo.onnx");
+  if(!f.isFile()){append("NOT IMPORTED: dit_turbo.onnx");return;}
+  if(!hash(f).equals(MODELS[1][1]))throw new IOException("DiT model integrity failed");
+  final int L=512,T=64;
+  float[] x=new float[L*64];Random rng=new Random(12345L);
+  for(int i=0;i<x.length;i++)x[i]=(float)rng.nextGaussian();
+  ShortBuffer cond=ByteBuffer.allocateDirect(T*1536*2).order(ByteOrder.nativeOrder()).asShortBuffer();
+  for(int i=0;i<T*1536;i++)cond.put(i,(short)(i%2==0?0x3000:0xb000));
+  OrtEnvironment env=OrtEnvironment.getEnvironment();
+  append("DiT Turbo: 512 synthetic latents, 64 synthetic conditioning tokens, one CPU step (not full generation)");
+  long start=System.nanoTime();
+  try(OrtSession.SessionOptions o=new OrtSession.SessionOptions()){
+   o.setIntraOpNumThreads(Math.min(4,Runtime.getRuntime().availableProcessors()));o.setInterOpNumThreads(1);o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
+   try(OrtSession session=env.createSession(f.getAbsolutePath(),o);
+       OnnxTensor xt=OnnxTensor.createTensor(env,FloatBuffer.wrap(x),new long[]{1,L,64});
+       OnnxTensor tt=OnnxTensor.createTensor(env,FloatBuffer.wrap(new float[]{0f}),new long[]{1});
+       OnnxTensor ct=OnnxTensor.createTensor(env,cond,new long[]{1,T,1536},OnnxJavaType.FLOAT16);
+       OnnxTensor gt=OnnxTensor.createTensor(env,FloatBuffer.wrap(new float[]{5f}),new long[]{1})){
+     append(String.format(Locale.ROOT,"DiT session ready: %.3f s",(System.nanoTime()-start)/1e9));
+     Map<String,OnnxTensor> feed=new HashMap<>();feed.put("x",xt);feed.put("t",tt);feed.put("cond",ct);feed.put("guidance",gt);
+     long t=System.nanoTime();
+     try(OrtSession.Result result=session.run(feed)){
+      OnnxTensor velocity=(OnnxTensor)result.get("v").orElseThrow(()->new IOException("Missing v"));
+      if(velocity.getInfo().type!=OnnxJavaType.FLOAT||!Arrays.equals(velocity.getInfo().getShape(),new long[]{1,L,64}))throw new IOException("Invalid velocity shape or type");
+      FloatBuffer values=velocity.getFloatBuffer();
+      if(values==null||values.remaining()!=L*64)throw new IOException("Invalid velocity buffer");
+      double energy=0;int n=0;
+      while(values.hasRemaining()){float v=values.get();if(!Float.isFinite(v)||!Float.isFinite(x[n++]+(199f/999f)*v))throw new IOException("Non-finite velocity or Euler update");energy+=(double)v*v;}
+      if(!(energy>0))throw new IOException("Zero velocity");
+      append(String.format(Locale.ROOT,"DiT one-step inference: %.3f s; %d finite velocities",(System.nanoTime()-t)/1e9,n));
+     }
+   }
+  }
+  append("DIT TURBO SMALL CPU INFERENCE PASS (synthetic conditioning; no mesh)");
  }
 
 }
