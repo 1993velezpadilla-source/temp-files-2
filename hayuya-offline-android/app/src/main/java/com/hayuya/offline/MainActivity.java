@@ -1,0 +1,75 @@
+package com.hayuya.offline;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.content.Intent;
+import android.net.Uri;
+import android.provider.DocumentsContract;
+import android.database.Cursor;
+import android.widget.*;
+import android.view.View;
+import android.graphics.Color;
+import ai.onnxruntime.*;
+import java.io.*;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+
+public final class MainActivity extends Activity {
+ private final ExecutorService worker=Executors.newSingleThreadExecutor();
+ private TextView log;
+ private Button importButton,probeButton;
+ private volatile boolean busy;
+ private static final int PICK=42;
+ private static final String[][] MODELS={
+ {"dinov2_giant_1022_int8.onnx","8429fb4bde0bccf4ed87429cd457f18993bcbc88a090512ea93192c8931c0de2"},
+ {"dit_turbo.onnx","c86df6cba75bb91874d521004a650d3d5ac7ce6b2406955e62ca6d54a9b6be7a"},
+ {"vae_kv.onnx","e508ca1b332394f0c996fd0157f4f0b4a4f76178e8fcbaa13e3e4a51b9de217e"},
+ {"vae_query.onnx","22c85052811c07ebac315b55a2c94a767723105767ed257832167d1a5838f310"}
+ };
+ private File models(){File d=new File(getFilesDir(),"models");d.mkdirs();return d;}
+ private void append(String s){runOnUiThread(()->log.append(s+"\n"));}
+ private void work(Runnable r){if(busy)return;busy=true;importButton.setEnabled(false);probeButton.setEnabled(false);
+ worker.execute(()->{try{r.run();}catch(Exception|LinkageError e){append("ERROR: "+e);}finally{runOnUiThread(()->{busy=false;importButton.setEnabled(true);probeButton.setEnabled(true);});}});}
+ @Override public void onCreate(Bundle state){super.onCreate(state);
+  LinearLayout col=new LinearLayout(this);col.setOrientation(1);int p=(int)(24*getResources().getDisplayMetrics().density);col.setPadding(p,p,p,p);col.setBackgroundColor(Color.rgb(15,21,33));
+  TextView title=new TextView(this);title.setText("HAYUYA 3D OFFLINE");title.setTextColor(Color.WHITE);title.setTextSize(25);col.addView(title);
+  TextView desc=new TextView(this);desc.setText("V0.1 · ARM64 CPU compatibility lab\nNo internet permission · No remote server\nGeneration and GLB export not implemented yet.\nPowered by Tencent Hunyuan (Mini Turbo 2.0).");desc.setTextColor(0xffc5cdd9);desc.setTextSize(15);col.addView(desc);
+  importButton=new Button(this);importButton.setText("Import ONNX model folder");col.addView(importButton);
+  probeButton=new Button(this);probeButton.setText("Test CPU model compatibility");col.addView(probeButton);
+  ScrollView sc=new ScrollView(this);log=new TextView(this);log.setTextColor(0xffd4e8f9);log.setTextIsSelectable(true);sc.addView(log);col.addView(sc,new LinearLayout.LayoutParams(-1,0,1));
+  setContentView(col);append("ABI: "+Arrays.toString(android.os.Build.SUPPORTED_ABIS));append("Available CPU threads: "+Runtime.getRuntime().availableProcessors());
+  importButton.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),PICK));
+  probeButton.setOnClickListener(v->work(this::probe));
+ }
+ @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==PICK&&result==RESULT_OK&&data!=null&&data.getData()!=null){Uri tree=data.getData();work(()->importModels(tree));}}
+ private void importModels(Uri tree){try{
+  String root=DocumentsContract.getTreeDocumentId(tree);Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,root);Map<String,String> ids=new HashMap<>();
+  try(Cursor c=getContentResolver().query(children,new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME},null,null,null)){
+   if(c==null)throw new IOException("Cannot read folder");while(c.moveToNext())ids.put(c.getString(1),c.getString(0));}
+  for(String[] m:MODELS)if(!ids.containsKey(m[0]))throw new IOException("Missing "+m[0]);
+  for(String[] m:MODELS){File dst=new File(models(),m[0]);if(dst.isFile()&&hash(dst).equals(m[1])){append("Already verified "+m[0]);continue;}
+   append("Importing "+m[0]);File temp=new File(models(),m[0]+".part");
+   try{Uri u=DocumentsContract.buildDocumentUriUsingTree(tree,ids.get(m[0]));
+    MessageDigest md=MessageDigest.getInstance("SHA-256");
+    try(InputStream in=getContentResolver().openInputStream(u);OutputStream out=new FileOutputStream(temp)){if(in==null)throw new IOException("No input");byte[] b=new byte[1024*1024];int n;while((n=in.read(b))!=-1){out.write(b,0,n);md.update(b,0,n);}}
+    if(!hex(md.digest()).equals(m[1]))throw new IOException("SHA-256 mismatch "+m[0]);
+    if(!temp.renameTo(dst))throw new IOException("Cannot install "+m[0]);append("Verified "+m[0]);
+   }finally{if(temp.exists())temp.delete();}
+  }append("All four files verified. Run compatibility test.");
+ }catch(Exception e){append("IMPORT FAILED: "+e);}}
+ private static String hex(byte[] bytes){StringBuilder s=new StringBuilder();for(byte b:bytes)s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
+ private static String hash(File f)throws Exception{MessageDigest m=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(f)){byte[] b=new byte[1024*1024];int n;while((n=in.read(b))!=-1)m.update(b,0,n);}return hex(m.digest());}
+ private void probe(){int passed=0;for(String[] m:MODELS){
+  File f=new File(models(),m[0]);try{
+   if(!f.isFile()||!hash(f).equals(m[1]))throw new IOException("Model absent or invalid");
+   append("Opening CPU session: "+m[0]);long start=android.os.SystemClock.elapsedRealtime();
+   OrtEnvironment env=OrtEnvironment.getEnvironment();
+   try(OrtSession.SessionOptions o=new OrtSession.SessionOptions()){
+    o.setIntraOpNumThreads(Math.min(4,Runtime.getRuntime().availableProcessors()));o.setInterOpNumThreads(1);
+    o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
+    try(OrtSession s=env.createSession(f.getAbsolutePath(),o)){append("Session OK: "+s.getInputNames()+" -> "+s.getOutputNames()+" ("+(android.os.SystemClock.elapsedRealtime()-start)+" ms)");passed++;}
+   }
+  }catch(Exception|LinkageError e){append("Session FAILED: "+e);}
+ }append("CPU session creation: "+passed+"/4. No inference or mesh generation certified.");}
+}
